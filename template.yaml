@@ -1,0 +1,445 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Assistente de Delivery com AWS Step Functions e Amazon Bedrock
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedPattern: '^[a-z0-9-]+$'
+  BedrockModelId:
+    Type: String
+    Description: Identificador ou ARN de um modelo habilitado no Amazon Bedrock
+  PreparationWaitSeconds:
+    Type: Number
+    Default: 10
+    MinValue: 0
+  DeliveryWaitSeconds:
+    Type: Number
+    Default: 10
+    MinValue: 0
+  RetainOrdersOnDelete:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Retém os dados da tabela quando a stack é removida
+
+Conditions:
+  ShouldRetainOrders: !Equals [!Ref RetainOrdersOnDelete, 'true']
+  ShouldDeleteOrders: !Equals [!Ref RetainOrdersOnDelete, 'false']
+
+Globals:
+  Function:
+    Runtime: python3.12
+    CodeUri: src/
+    Timeout: 30
+    MemorySize: 256
+    Tracing: Active
+    Environment:
+      Variables:
+        ORDERS_TABLE_NAME: !If [ShouldRetainOrders, !Ref RetainedOrdersTable, !Ref DemoOrdersTable]
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        APP_ENVIRONMENT: !Ref EnvironmentName
+
+Resources:
+  DeliveryApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub delivery-assistant-${EnvironmentName}
+      StageName: !Ref EnvironmentName
+      TracingEnabled: true
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          LoggingLevel: INFO
+          DataTraceEnabled: false
+
+  DemoOrdersTable:
+    Type: AWS::DynamoDB::Table
+    Condition: ShouldDeleteOrders
+    Properties:
+      TableName: !Sub delivery-assistant-orders-${EnvironmentName}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+
+  RetainedOrdersTable:
+    Type: AWS::DynamoDB::Table
+    Condition: ShouldRetainOrders
+    Properties:
+      TableName: !Sub delivery-assistant-orders-${EnvironmentName}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+
+  SubmitOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: submit_order.app.lambda_handler
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref DeliveryStateMachine
+      Policies:
+        - DynamoDBWritePolicy:
+            TableName: !If [ShouldRetainOrders, !Ref RetainedOrdersTable, !Ref DemoOrdersTable]
+        - Statement:
+            Effect: Allow
+            Action: states:StartExecution
+            Resource: !Ref DeliveryStateMachine
+      Events:
+        CreateOrder:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DeliveryApi
+            Path: /orders
+            Method: post
+
+  GetOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: get_order.app.lambda_handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !If [ShouldRetainOrders, !Ref RetainedOrdersTable, !Ref DemoOrdersTable]
+      Events:
+        GetOrder:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DeliveryApi
+            Path: /orders/{orderId}
+            Method: get
+
+  ValidateOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: validate_order.app.lambda_handler
+
+  ProcessPaymentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: process_payment.app.lambda_handler
+
+  PersonalizeOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: personalize_order.app.lambda_handler
+      Policies:
+        - Statement:
+            Effect: Allow
+            Action:
+              - bedrock:InvokeModel
+            Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/*
+
+  UpdateOrderStatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: update_order_status.app.lambda_handler
+      Policies:
+        - DynamoDBWritePolicy:
+            TableName: !If [ShouldRetainOrders, !Ref RetainedOrdersTable, !Ref DemoOrdersTable]
+
+  HandleProcessingErrorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handle_processing_error.app.lambda_handler
+      Policies:
+        - DynamoDBWritePolicy:
+            TableName: !If [ShouldRetainOrders, !Ref RetainedOrdersTable, !Ref DemoOrdersTable]
+
+  DeliveryStateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/vendedlogs/states/delivery-assistant-${EnvironmentName}
+      RetentionInDays: 14
+
+  DeliveryStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub delivery-assistant-${EnvironmentName}
+      Type: STANDARD
+      Tracing:
+        Enabled: true
+      Logging:
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt DeliveryStateMachineLogGroup.Arn
+        IncludeExecutionData: false
+        Level: ALL
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ValidateOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ProcessPaymentFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref PersonalizeOrderFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref UpdateOrderStatusFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref HandleProcessingErrorFunction
+        - Statement:
+            Effect: Allow
+            Action:
+              - logs:CreateLogDelivery
+              - logs:GetLogDelivery
+              - logs:UpdateLogDelivery
+              - logs:DeleteLogDelivery
+              - logs:ListLogDeliveries
+              - logs:DescribeLogGroups
+              - logs:DescribeResourcePolicies
+              - logs:PutResourcePolicy
+            Resource: '*'
+      DefinitionSubstitutions:
+        ValidateOrderFunctionArn: !GetAtt ValidateOrderFunction.Arn
+        ProcessPaymentFunctionArn: !GetAtt ProcessPaymentFunction.Arn
+        PersonalizeOrderFunctionArn: !GetAtt PersonalizeOrderFunction.Arn
+        UpdateOrderStatusFunctionArn: !GetAtt UpdateOrderStatusFunction.Arn
+        HandleProcessingErrorFunctionArn: !GetAtt HandleProcessingErrorFunction.Arn
+        PreparationWaitSeconds: !Ref PreparationWaitSeconds
+        DeliveryWaitSeconds: !Ref DeliveryWaitSeconds
+      Definition:
+        StartAt: UpdateStatusValidating
+        States:
+          UpdateStatusValidating:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${UpdateOrderStatusFunctionArn}
+              Payload:
+                order.$: $
+                status: VALIDATING
+            ResultPath: null
+            Retry:
+              - ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: HandleProcessingError
+            Next: ValidateOrder
+          ValidateOrder:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${ValidateOrderFunctionArn}
+              Payload:
+                order.$: $
+            ResultPath: $.validation
+            Retry:
+              - ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: HandleProcessingError
+            Next: ChoiceOrderValid
+          ChoiceOrderValid:
+            Type: Choice
+            Choices:
+              - Variable: $.validation.Payload.valid
+                BooleanEquals: true
+                Next: UpdateStatusPaymentPending
+            Default: UpdateStatusInvalid
+          UpdateStatusInvalid:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${UpdateOrderStatusFunctionArn}
+              Payload:
+                order.$: $
+                status: INVALID
+            ResultPath: null
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: HandleProcessingError
+            Next: InvalidOrder
+          InvalidOrder:
+            Type: Succeed
+          UpdateStatusPaymentPending:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${UpdateOrderStatusFunctionArn}
+              Payload:
+                order.$: $
+                status: PAYMENT_PENDING
+                total.$: $.validation.Payload.total
+            ResultPath: null
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: HandleProcessingError
+            Next: ProcessPayment
+          ProcessPayment:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${ProcessPaymentFunctionArn}
+              Payload:
+                order.$: $
+            ResultPath: $.payment
+            Retry:
+              - ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException]
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: HandleProcessingError
+            Next: ChoicePaymentApproved
+          ChoicePaymentApproved:
+            Type: Choice
+            Choices:
+              - Variable: $.payment.Payload.approved
+                BooleanEquals: true
+                Next: UpdateStatusPaymentApproved
+            Default: UpdateStatusPaymentFailed
+          UpdateStatusPaymentFailed:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${UpdateOrderStatusFunctionArn}
+              Payload:
+                order.$: $
+                status: PAYMENT_FAILED
+            ResultPath: null
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: HandleProcessingError
+            Next: PaymentFailed
+          PaymentFailed:
+            Type: Succeed
+          UpdateStatusPaymentApproved:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${UpdateOrderStatusFunctionArn}
+              Payload:
+                order.$: $
+                status: PAYMENT_APPROVED
+            ResultPath: null
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: HandleProcessingError
+            Next: GeneratePersonalizedMessageWithBedrock
+          GeneratePersonalizedMessageWithBedrock:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${PersonalizeOrderFunctionArn}
+              Payload:
+                order.$: $
+                status: PAYMENT_APPROVED
+            ResultPath: $.personalization
+            Retry:
+              - ErrorEquals: [Lambda.ServiceException, Lambda.AWSLambdaException, Lambda.SdkClientException]
+                IntervalSeconds: 2
+                MaxAttempts: 2
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: HandleProcessingError
+            Next: UpdateStatusPreparing
+          UpdateStatusPreparing:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${UpdateOrderStatusFunctionArn}
+              Payload:
+                order.$: $
+                status: PREPARING
+                customerMessage.$: $.personalization.Payload.customerMessage
+                orderSummary.$: $.personalization.Payload.orderSummary
+            ResultPath: null
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: HandleProcessingError
+            Next: WaitPreparation
+          WaitPreparation:
+            Type: Wait
+            Seconds: ${PreparationWaitSeconds}
+            Next: UpdateStatusOutForDelivery
+          UpdateStatusOutForDelivery:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${UpdateOrderStatusFunctionArn}
+              Payload:
+                order.$: $
+                status: OUT_FOR_DELIVERY
+            ResultPath: null
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: HandleProcessingError
+            Next: WaitDelivery
+          WaitDelivery:
+            Type: Wait
+            Seconds: ${DeliveryWaitSeconds}
+            Next: UpdateStatusDelivered
+          UpdateStatusDelivered:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${UpdateOrderStatusFunctionArn}
+              Payload:
+                order.$: $
+                status: DELIVERED
+            ResultPath: null
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.error
+                Next: HandleProcessingError
+            Next: Delivered
+          Delivered:
+            Type: Succeed
+          HandleProcessingError:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: ${HandleProcessingErrorFunctionArn}
+              Payload:
+                order.$: $
+                error.$: $.error
+            ResultPath: null
+            End: true
+
+Outputs:
+  ApiUrl:
+    Description: URL base da API de pedidos
+    Value: !Sub https://${DeliveryApi}.execute-api.${AWS::Region}.amazonaws.com/${EnvironmentName}
+  OrdersTableName:
+    Description: Nome da tabela DynamoDB de pedidos
+    Value: !If [ShouldRetainOrders, !Ref RetainedOrdersTable, !Ref DemoOrdersTable]
+  StateMachineArn:
+    Description: ARN da máquina de estados de delivery
+    Value: !Ref DeliveryStateMachine

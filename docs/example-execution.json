@@ -1,0 +1,18 @@
+{
+  "orderId": "9a22864c-d0b4-4f9b-9c5f-9ac43114a2b4",
+  "status": "DELIVERED",
+  "total": 59.8,
+  "customerMessage": "Willie, seu pedido foi aprovado e já está sendo preparado.",
+  "orderSummary": "2 hambúrgueres e 1 refrigerante, total de R$ 59,80.",
+  "createdAt": "2026-07-27T18:00:00Z",
+  "updatedAt": "2026-07-27T18:00:20Z",
+  "statusHistory": [
+    {"status": "RECEIVED", "timestamp": "2026-07-27T18:00:00Z"},
+    {"status": "VALIDATING", "timestamp": "2026-07-27T18:00:01Z"},
+    {"status": "PAYMENT_PENDING", "timestamp": "2026-07-27T18:00:02Z"},
+    {"status": "PAYMENT_APPROVED", "timestamp": "2026-07-27T18:00:03Z"},
+    {"status": "PREPARING", "timestamp": "2026-07-27T18:00:04Z"},
+    {"status": "OUT_FOR_DELIVERY", "timestamp": "2026-07-27T18:00:14Z"},
+    {"status": "DELIVERED", "timestamp": "2026-07-27T18:00:24Z"}
+  ]
+}

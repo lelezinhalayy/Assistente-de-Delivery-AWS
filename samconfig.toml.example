@@ -1,0 +1,9 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "delivery-assistant-aws"
+resolve_s3 = true
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+region = "us-east-1"
+parameter_overrides = "EnvironmentName=dev BedrockModelId=YOUR_BEDROCK_MODEL_ID PreparationWaitSeconds=10 DeliveryWaitSeconds=10 RetainOrdersOnDelete=false"
